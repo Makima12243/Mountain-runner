@@ -1,0 +1,660 @@
+import React, { useEffect, useRef, useState, useCallback } from 'react';
+import { CANVAS_WIDTH, CANVAS_HEIGHT, PHYSICS, COLORS, INITIAL_LIVES, TILE_SIZE, PLATFORM_HEIGHT } from '../constants';
+import { Entity, Platform, Coin, Spike, InputState, Particle } from '../types';
+import HUD from './HUD';
+
+interface GameProps {
+  onGameOver: (score: number) => void;
+}
+
+const Game: React.FC<GameProps> = ({ onGameOver }) => {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const requestRef = useRef<number>(0);
+  const scoreRef = useRef(0);
+  const livesRef = useRef(INITIAL_LIVES);
+  const frameCountRef = useRef(0);
+  
+  // React State for UI updates only (to avoid re-rendering game loop on every frame)
+  const [uiScore, setUiScore] = useState(0);
+  const [uiLives, setUiLives] = useState(INITIAL_LIVES);
+  const [isPaused, setIsPaused] = useState(false);
+
+  // Game State Refs
+  const playerRef = useRef<Entity & { isGrounded: boolean; canDoubleJump: boolean; facingRight: boolean; animationFrame: number }>({
+    x: 100,
+    y: 300,
+    width: 40,
+    height: 60,
+    vx: 0,
+    vy: 0,
+    isGrounded: false,
+    canDoubleJump: false,
+    facingRight: true,
+    animationFrame: 0,
+  });
+
+  const cameraRef = useRef({ x: 0, y: 0 });
+  const platformsRef = useRef<Platform[]>([]);
+  const coinsRef = useRef<Coin[]>([]);
+  const spikesRef = useRef<Spike[]>([]);
+  const particlesRef = useRef<Particle[]>([]);
+  const inputRef = useRef<InputState>({ left: false, right: false, jump: false });
+  const lastGenXRef = useRef(0);
+
+  // Initialize Game World
+  const initWorld = useCallback(() => {
+    playerRef.current = {
+      x: 100,
+      y: 300,
+      width: 40,
+      height: 60,
+      vx: 0,
+      vy: 0,
+      isGrounded: false,
+      canDoubleJump: false,
+      facingRight: true,
+      animationFrame: 0,
+    };
+    cameraRef.current = { x: 0, y: 0 };
+    scoreRef.current = 0;
+    livesRef.current = INITIAL_LIVES;
+    setUiScore(0);
+    setUiLives(INITIAL_LIVES);
+    platformsRef.current = [];
+    coinsRef.current = [];
+    spikesRef.current = [];
+    particlesRef.current = [];
+    lastGenXRef.current = 0;
+
+    // Initial Platform
+    generatePlatform(0, 800, 500);
+    // Generate some ahead
+    for (let i = 0; i < 5; i++) {
+      generateChunk();
+    }
+  }, []);
+
+  const generatePlatform = (x: number, width: number, y: number, type: Platform['type'] = 'normal') => {
+    platformsRef.current.push({
+      x,
+      y,
+      width,
+      height: PLATFORM_HEIGHT,
+      vx: 0,
+      vy: 0,
+      id: Math.random().toString(36).substr(2, 9),
+      type,
+    });
+  };
+
+  const generateChunk = () => {
+    const minGap = 100;
+    const maxGap = 250;
+    const minWidth = 200;
+    const maxWidth = 600;
+    const minY = 200;
+    const maxY = 550;
+
+    const lastX = lastGenXRef.current;
+    
+    // Determine start X for new platform
+    // If it's the very first generation (lastX is 0), we might have already added the start platform manually.
+    // If we rely on lastGenXRef being updated by generatePlatform, we need to track it.
+    
+    let startX = lastX;
+    if (platformsRef.current.length > 0) {
+      const lastPlat = platformsRef.current[platformsRef.current.length - 1];
+      startX = lastPlat.x + lastPlat.width;
+    }
+
+    const gap = minGap + Math.random() * (maxGap - minGap);
+    const width = minWidth + Math.random() * (maxWidth - minWidth);
+    
+    // Keep Y reachable
+    let prevY = 500;
+    if (platformsRef.current.length > 0) {
+        prevY = platformsRef.current[platformsRef.current.length - 1].y;
+    }
+    
+    // Random height change, clamped
+    let y = prevY + (Math.random() * 200 - 100);
+    y = Math.max(minY, Math.min(maxY, y));
+
+    generatePlatform(startX + gap, width, y);
+    
+    // Add decorations/hazards
+    const platCenterX = startX + gap + width / 2;
+    
+    // Chance for coins
+    if (Math.random() > 0.3) {
+      const coinPattern = Math.random();
+      if (coinPattern > 0.5) {
+        // Line of coins
+        for (let i = 0; i < 3; i++) {
+          coinsRef.current.push({
+            x: startX + gap + 50 + i * 40,
+            y: y - 60,
+            radius: 12,
+            id: Math.random().toString(),
+            collected: false,
+            baseY: y - 60
+          });
+        }
+      } else {
+        // Arc
+        for (let i = 0; i < 5; i++) {
+             coinsRef.current.push({
+            x: startX + gap + 20 + i * 40,
+            y: y - 60 - Math.sin(i * 0.8) * 40,
+            radius: 12,
+            id: Math.random().toString(),
+            collected: false,
+            baseY: y - 60 - Math.sin(i * 0.8) * 40
+          });
+        }
+      }
+    }
+
+    // Chance for spikes
+    if (width > 300 && Math.random() > 0.6) {
+      spikesRef.current.push({
+        x: startX + gap + width / 2 - 20,
+        y: y - 30, // Spike height
+        width: 40,
+        height: 30,
+        id: Math.random().toString(),
+      });
+    }
+
+    lastGenXRef.current = startX + gap + width;
+  };
+
+  const createParticles = (x: number, y: number, color: string, count: number) => {
+    for (let i = 0; i < count; i++) {
+      particlesRef.current.push({
+        x,
+        y,
+        width: Math.random() * 6 + 2,
+        height: Math.random() * 6 + 2,
+        vx: (Math.random() - 0.5) * 10,
+        vy: (Math.random() - 0.5) * 10,
+        life: 1.0,
+        maxLife: 1.0,
+        alpha: 1,
+        color: color,
+        id: Math.random().toString()
+      });
+    }
+  };
+
+  const resetPlayerPos = () => {
+    // Find a safe spot back on the last safe platform
+    // For simplicity in this runner, we just put them above the nearest platform to the left or center camera
+    // But since it scrolls, let's put them a bit back and high up
+    const currentCamX = cameraRef.current.x;
+    const safePlatform = platformsRef.current.find(p => p.x > currentCamX + 100);
+    
+    if (safePlatform) {
+      playerRef.current.x = safePlatform.x + 20;
+      playerRef.current.y = safePlatform.y - 100;
+    } else {
+       // Fallback
+       playerRef.current.x = currentCamX + 100;
+       playerRef.current.y = 100;
+    }
+    
+    playerRef.current.vx = 0;
+    playerRef.current.vy = 0;
+  };
+
+  const update = () => {
+    if (isPaused) return;
+
+    const player = playerRef.current;
+    
+    // --- Physics ---
+    
+    // Horizontal Movement
+    if (inputRef.current.right) {
+      player.vx += PHYSICS.MOVE_SPEED;
+      player.facingRight = true;
+    } else if (inputRef.current.left) {
+      player.vx -= PHYSICS.MOVE_SPEED;
+      player.facingRight = false;
+    } else {
+      player.vx *= PHYSICS.FRICTION;
+    }
+
+    // Clamp speed
+    player.vx = Math.max(Math.min(player.vx, PHYSICS.MAX_SPEED), -PHYSICS.MAX_SPEED);
+    player.x += player.vx;
+
+    // Gravity
+    player.vy += PHYSICS.GRAVITY;
+    player.y += player.vy;
+
+    // --- Collision ---
+    player.isGrounded = false;
+
+    // Platform Collision
+    for (const plat of platformsRef.current) {
+      // Basic AABB
+      if (
+        player.x < plat.x + plat.width &&
+        player.x + player.width > plat.x &&
+        player.y + player.height > plat.y &&
+        player.y < plat.y + plat.height
+      ) {
+        // Resolve Collision
+        // Only resolve if coming from top and falling
+        const prevY = player.y - player.vy;
+        if (prevY + player.height <= plat.y + 10 && player.vy >= 0) { // +10 tolerance
+            player.y = plat.y - player.height;
+            player.vy = 0;
+            player.isGrounded = true;
+            player.canDoubleJump = true;
+        }
+      }
+    }
+
+    // Coin Collection
+    coinsRef.current.forEach(coin => {
+      if (coin.collected) return;
+      const dx = (player.x + player.width / 2) - coin.x;
+      const dy = (player.y + player.height / 2) - coin.y;
+      const distance = Math.sqrt(dx * dx + dy * dy);
+      
+      if (distance < coin.radius + player.width / 2) {
+        coin.collected = true;
+        scoreRef.current += 10;
+        setUiScore(scoreRef.current);
+        createParticles(coin.x, coin.y, COLORS.COIN, 8);
+      }
+    });
+
+    // Spike Collision
+    spikesRef.current.forEach(spike => {
+       if (
+        player.x + 10 < spike.x + spike.width && // Hitbox shrinking for leniency
+        player.x + player.width - 10 > spike.x &&
+        player.y + player.height - 10 > spike.y &&
+        player.y < spike.y + spike.height
+      ) {
+         handleDeath();
+      }
+    });
+
+    // Death by falling
+    if (player.y > CANVAS_HEIGHT + 100) {
+      handleDeath();
+    }
+
+    // --- World Generation ---
+    if (player.x > lastGenXRef.current - CANVAS_WIDTH) {
+      generateChunk();
+    }
+
+    // Cleanup entities that are far behind
+    if (platformsRef.current.length > 20) {
+        const cutoff = cameraRef.current.x - 200;
+        platformsRef.current = platformsRef.current.filter(p => p.x + p.width > cutoff);
+        coinsRef.current = coinsRef.current.filter(c => c.x > cutoff && !c.collected);
+        spikesRef.current = spikesRef.current.filter(s => s.x > cutoff);
+    }
+
+    // --- Particles ---
+    particlesRef.current.forEach(p => {
+        p.x += p.vx;
+        p.y += p.vy;
+        p.life -= 0.05;
+        p.alpha = p.life;
+    });
+    particlesRef.current = particlesRef.current.filter(p => p.life > 0);
+
+
+    // --- Camera Follow ---
+    // Target camera X to center player somewhat, but don't let it go back too much
+    const targetCamX = player.x - CANVAS_WIDTH * 0.3; 
+    // Smooth lerp
+    cameraRef.current.x += (targetCamX - cameraRef.current.x) * 0.1;
+    
+    // Animation frame
+    if (Math.abs(player.vx) > 0.5) {
+        player.animationFrame += 0.2;
+    } else {
+        player.animationFrame = 0;
+    }
+
+    frameCountRef.current++;
+  };
+
+  const handleDeath = () => {
+     livesRef.current -= 1;
+     setUiLives(livesRef.current);
+     createParticles(playerRef.current.x, playerRef.current.y, COLORS.PLAYER_SHIRT, 20);
+     
+     if (livesRef.current <= 0) {
+         onGameOver(scoreRef.current);
+     } else {
+         resetPlayerPos();
+     }
+  };
+
+  const draw = (ctx: CanvasRenderingContext2D) => {
+    // Clear
+    ctx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+
+    // --- Background ---
+    const camX = cameraRef.current.x;
+
+    // Sky Gradient
+    const gradient = ctx.createLinearGradient(0, 0, 0, CANVAS_HEIGHT);
+    gradient.addColorStop(0, COLORS.SKY_GRADIENT_TOP);
+    gradient.addColorStop(1, COLORS.SKY_GRADIENT_BOTTOM);
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+
+    // Parallax Mountains
+    // Far mountains
+    ctx.fillStyle = '#A0AEC0'; // Light grey blue
+    drawMountains(ctx, camX * 0.2, 200, 300);
+    // Near mountains
+    ctx.fillStyle = COLORS.SPIKE; // Slate
+    drawMountains(ctx, camX * 0.5, 100, 150);
+
+    // Water (at bottom) - Parallax slightly
+    ctx.fillStyle = COLORS.WATER;
+    ctx.fillRect(0, CANVAS_HEIGHT - 80, CANVAS_WIDTH, 80);
+    
+    // Water waves
+    ctx.fillStyle = COLORS.WATER_DARK;
+    const waveOffset = (frameCountRef.current * 2) % 100;
+    for(let i=0; i < CANVAS_WIDTH + 100; i+= 50) {
+        ctx.beginPath();
+        ctx.arc(i - waveOffset, CANVAS_HEIGHT - 70, 30, 0, Math.PI * 2);
+        ctx.fill();
+    }
+
+    ctx.save();
+    // Apply Camera Transform
+    ctx.translate(-Math.floor(camX), 0);
+
+    // --- Entities ---
+
+    // Platforms
+    platformsRef.current.forEach(plat => {
+      // Dirt body
+      ctx.fillStyle = COLORS.GROUND_BODY;
+      ctx.fillRect(plat.x, plat.y, plat.width, plat.height);
+      
+      // Grass top
+      ctx.fillStyle = COLORS.GROUND_TOP;
+      ctx.fillRect(plat.x, plat.y, plat.width, 15); // Top 15px is grass
+      
+      // Grass decorations
+      ctx.beginPath();
+      for(let i=0; i < plat.width; i+= 20) {
+         ctx.moveTo(plat.x + i, plat.y + 15);
+         ctx.lineTo(plat.x + i + 10, plat.y + 25);
+         ctx.lineTo(plat.x + i + 20, plat.y + 15);
+      }
+      ctx.fill();
+    });
+
+    // Spikes
+    ctx.fillStyle = '#546E7A';
+    spikesRef.current.forEach(spike => {
+      ctx.beginPath();
+      ctx.moveTo(spike.x, spike.y + spike.height);
+      ctx.lineTo(spike.x + spike.width / 2, spike.y);
+      ctx.lineTo(spike.x + spike.width, spike.y + spike.height);
+      ctx.fill();
+    });
+
+    // Coins
+    coinsRef.current.forEach(coin => {
+      if (coin.collected) return;
+      const bob = Math.sin(frameCountRef.current * 0.1) * 5;
+      
+      ctx.fillStyle = COLORS.COIN;
+      ctx.beginPath();
+      ctx.arc(coin.x, coin.baseY + bob, coin.radius, 0, Math.PI * 2);
+      ctx.fill();
+      
+      // Shine
+      ctx.fillStyle = COLORS.COIN_SHINE;
+      ctx.beginPath();
+      ctx.arc(coin.x - 3, coin.baseY + bob - 3, coin.radius / 3, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    // Player
+    const p = playerRef.current;
+    
+    // Simple Character Drawing
+    ctx.save();
+    ctx.translate(p.x + p.width / 2, p.y + p.height / 2);
+    // Flip if facing left
+    if (!p.facingRight) ctx.scale(-1, 1);
+    
+    // Legs (Animated)
+    const legOffset = Math.sin(p.animationFrame) * 10;
+    ctx.fillStyle = COLORS.PLAYER_PANTS; // Jeans
+    // Back leg
+    ctx.fillRect(-10 + legOffset, 10, 8, 20);
+    // Front leg
+    ctx.fillRect(2 - legOffset, 10, 8, 20);
+
+    // Body (Shirt)
+    ctx.fillStyle = COLORS.PLAYER_SHIRT; // Red shirt
+    ctx.fillRect(-12, -10, 24, 25);
+    
+    // Head
+    ctx.fillStyle = COLORS.PLAYER_SKIN; // Skin
+    ctx.beginPath();
+    ctx.arc(0, -18, 12, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Cap
+    ctx.fillStyle = COLORS.PLAYER_CAP; // Red Cap
+    ctx.beginPath();
+    ctx.arc(0, -20, 13, Math.PI, 0); // Top half
+    ctx.lineTo(18, -20); // Peak
+    ctx.lineTo(13, -15);
+    ctx.lineTo(-13, -15);
+    ctx.fill();
+
+    // Eye
+    ctx.fillStyle = 'black';
+    ctx.beginPath();
+    ctx.arc(6, -18, 1.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.restore();
+
+    // Particles
+    particlesRef.current.forEach(part => {
+        ctx.globalAlpha = part.alpha;
+        ctx.fillStyle = part.color || 'white';
+        ctx.fillRect(part.x, part.y, part.width, part.height);
+        ctx.globalAlpha = 1.0;
+    });
+
+    ctx.restore();
+  };
+
+  const drawMountains = (ctx: CanvasRenderingContext2D, parallaxX: number, height: number, period: number) => {
+    ctx.beginPath();
+    ctx.moveTo(0, CANVAS_HEIGHT);
+    // Draw saw-tooth pattern based on screen width
+    for (let x = 0; x <= CANVAS_WIDTH + period; x += period) {
+      // Calculate shifted X for parallax loop
+      const shiftedX = (x - (parallaxX % period)) - period; 
+      // Peak
+      ctx.lineTo(shiftedX + period / 2, CANVAS_HEIGHT - height);
+      // Valley
+      ctx.lineTo(shiftedX + period, CANVAS_HEIGHT);
+    }
+    ctx.fill();
+  };
+
+  // --- Input Handlers ---
+  const handleKeyDown = useCallback((e: KeyboardEvent) => {
+    switch (e.code) {
+      case 'ArrowLeft':
+      case 'KeyA':
+        inputRef.current.left = true;
+        break;
+      case 'ArrowRight':
+      case 'KeyD':
+        inputRef.current.right = true;
+        break;
+      case 'Space':
+      case 'ArrowUp':
+      case 'KeyW':
+        if (!inputRef.current.jump) {
+             performJump();
+             inputRef.current.jump = true;
+        }
+        break;
+    }
+  }, []);
+
+  const handleKeyUp = useCallback((e: KeyboardEvent) => {
+    switch (e.code) {
+      case 'ArrowLeft':
+      case 'KeyA':
+        inputRef.current.left = false;
+        break;
+      case 'ArrowRight':
+      case 'KeyD':
+        inputRef.current.right = false;
+        break;
+      case 'Space':
+      case 'ArrowUp':
+      case 'KeyW':
+        inputRef.current.jump = false;
+        break;
+    }
+  }, []);
+  
+  const performJump = () => {
+      const p = playerRef.current;
+      if (p.isGrounded) {
+          p.vy = PHYSICS.JUMP_FORCE;
+          p.isGrounded = false;
+          // Spawn dust particles
+          createParticles(p.x + p.width/2, p.y + p.height, '#E0E0E0', 5);
+      } else if (p.canDoubleJump) {
+          p.vy = PHYSICS.DOUBLE_JUMP_FORCE;
+          p.canDoubleJump = false;
+          createParticles(p.x + p.width/2, p.y + p.height, '#FFF', 5);
+      }
+  };
+
+  // Touch controls for mobile
+  const handleTouchStart = useCallback((e: React.TouchEvent) => {
+     const touch = e.touches[0];
+     const width = window.innerWidth;
+     
+     if (touch.clientX < width / 2) {
+         // Left side: Jump (Wait, usually platformers left is back, right is forward. Let's do virtual buttons style logic implicitly)
+         // Actually, let's make it simpler: Tap Left side = Jump? No, standard is Left/Right thumb.
+         // Let's implement simplified controls: Tap Right = Move Right, Tap Left = Move Left, Tap Both/Top = Jump.
+         // Or simpler: Auto-run isn't active.
+         // Let's rely on simple overlay buttons in the HUD for mobile or zone logic.
+         // Logic: Screen split into 3 vertical zones?
+         // Left 30%: Move Left. Right 30%: Move Right. Center: Jump.
+     }
+  }, []);
+
+  // --- Game Loop ---
+  const tick = useCallback(() => {
+    update();
+    if (canvasRef.current) {
+        const ctx = canvasRef.current.getContext('2d');
+        if (ctx) draw(ctx);
+    }
+    requestRef.current = requestAnimationFrame(tick);
+  }, [isPaused]); // Re-create if pause state changes? No, handle inside.
+
+  useEffect(() => {
+    initWorld();
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keyup', handleKeyUp);
+    requestRef.current = requestAnimationFrame(tick);
+
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+      if (requestRef.current) cancelAnimationFrame(requestRef.current);
+    };
+  }, [initWorld, tick, handleKeyDown, handleKeyUp]);
+
+  // Handle Window Resize
+  useEffect(() => {
+      const handleResize = () => {
+          // You could implement dynamic canvas sizing here
+          // For now, we stick to fixed internal resolution scaled by CSS
+      }
+      window.addEventListener('resize', handleResize);
+      return () => window.removeEventListener('resize', handleResize);
+  }, []);
+  
+  // Mobile virtual controls handlers
+  const onLeftBtn = (active: boolean) => { inputRef.current.left = active; };
+  const onRightBtn = (active: boolean) => { inputRef.current.right = active; };
+  const onJumpBtn = (active: boolean) => { 
+      if(active && !inputRef.current.jump) performJump();
+      inputRef.current.jump = active; 
+  };
+
+  return (
+    <div className="relative w-full h-full bg-gray-900 flex items-center justify-center">
+      <HUD 
+        score={uiScore} 
+        lives={uiLives} 
+        isPaused={isPaused} 
+        onPauseToggle={() => setIsPaused(!isPaused)} 
+      />
+      
+      {/* Game Canvas */}
+      <canvas
+        ref={canvasRef}
+        width={CANVAS_WIDTH}
+        height={CANVAS_HEIGHT}
+        className="max-w-full max-h-full object-contain shadow-2xl rounded-lg bg-blue-300"
+      />
+
+      {/* Mobile Controls Overlay (Visible on touch devices primarily, but kept for all for simplicity in this demo) */}
+      <div className="absolute bottom-4 left-4 flex gap-4 md:hidden">
+          <button 
+            className="w-16 h-16 bg-white/20 rounded-full backdrop-blur-sm border-2 border-white/40 active:bg-white/40 flex items-center justify-center"
+            onTouchStart={() => onLeftBtn(true)} onTouchEnd={() => onLeftBtn(false)}
+            onMouseDown={() => onLeftBtn(true)} onMouseUp={() => onLeftBtn(false)}
+          >
+            <svg className="w-8 h-8 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" /></svg>
+          </button>
+          <button 
+            className="w-16 h-16 bg-white/20 rounded-full backdrop-blur-sm border-2 border-white/40 active:bg-white/40 flex items-center justify-center"
+            onTouchStart={() => onRightBtn(true)} onTouchEnd={() => onRightBtn(false)}
+            onMouseDown={() => onRightBtn(true)} onMouseUp={() => onRightBtn(false)}
+          >
+             <svg className="w-8 h-8 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" /></svg>
+          </button>
+      </div>
+
+      <div className="absolute bottom-4 right-4 md:hidden">
+          <button 
+            className="w-20 h-20 bg-red-500/40 rounded-full backdrop-blur-sm border-2 border-red-200/40 active:bg-red-500/60 flex items-center justify-center"
+            onTouchStart={() => onJumpBtn(true)} onTouchEnd={() => onJumpBtn(false)}
+            onMouseDown={() => onJumpBtn(true)} onMouseUp={() => onJumpBtn(false)}
+          >
+             <span className="text-white font-bold">JUMP</span>
+          </button>
+      </div>
+    </div>
+  );
+};
+
+export default Game;
